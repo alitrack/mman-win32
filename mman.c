@@ -2,7 +2,6 @@
 #include <windows.h>
 #include <errno.h>
 #include <io.h>
-#include <psapi.h>
 
 #include "mman.h"
 
@@ -10,7 +9,9 @@
 #define FILE_MAP_EXECUTE    0x0020
 #endif /* FILE_MAP_EXECUTE */
 
-/* PrefetchVirtualMemory (Vista+) and OfferVirtualMemory (Windows 11 21H2+)
+/* PrefetchVirtualMemory (Vista+),
+ * QueryWorkingSetEx (Vista+) and
+ * OfferVirtualMemory (Windows 11 21H2+)
  * may be undeclared by older mingw-w64 / SDK headers and are absent on
  * older Windows versions. Resolve them at runtime and degrade to a no-op
  * when unavailable, so the build does not depend on a particular header set.
@@ -21,8 +22,46 @@ typedef struct __mman_mem_range
     SIZE_T  NumberOfBytes;
 } __mman_mem_range;
 
+typedef struct __mman_working_set_ex_block
+{
+    ULONG_PTR Flags;
+    union {
+      struct {
+        ULONG_PTR Valid : 1;
+        ULONG_PTR ShareCount : 3;
+        ULONG_PTR Win32Protection : 11;
+        ULONG_PTR Shared : 1;
+        ULONG_PTR Node : 6;
+        ULONG_PTR Locked : 1;
+        ULONG_PTR LargePage : 1;
+        ULONG_PTR Reserved : 7;
+        ULONG_PTR Bad : 1;
+  #ifdef _WIN64
+        ULONG_PTR ReservedUlong : 32;
+  #endif
+      };
+      struct {
+        ULONG_PTR Valid : 1;
+        ULONG_PTR Reserved0 : 14;
+        ULONG_PTR Shared : 1;
+        ULONG_PTR Reserved1 : 15;
+        ULONG_PTR Bad : 1;
+  #ifdef _WIN64
+        ULONG_PTR ReservedUlong : 32;
+  #endif
+      } Invalid;
+    };
+} __mman_working_set_ex_block;
+
+typedef struct __mman_working_set_ex_info
+{
+    PVOID                        VirtualAddress;
+    __mman_working_set_ex_block  VirtualAttributes;
+} __mman_working_set_ex_info;
+
 typedef WINBOOL (WINAPI *__pvm_t)(HANDLE, DWORD, const __mman_mem_range *, DWORD);
 typedef DWORD   (WINAPI *__ovm_t)(PVOID, SIZE_T, DWORD);
+typedef WINBOOL (WINAPI *__qwse_t)(HANDLE, PVOID, DWORD);
 
 static __pvm_t pvm_fn(void)
 {
@@ -33,6 +72,22 @@ static __pvm_t pvm_fn(void)
         HMODULE k = GetModuleHandleA("kernel32.dll");
         if (k)
             fn = (__pvm_t)GetProcAddress(k, "PrefetchVirtualMemory");
+        done = 1;
+    }
+    return fn;
+}
+
+static __qwse_t qwse_fn(void)
+{
+    static __qwse_t fn = NULL;
+    static int done = 0;
+    if (!done)
+    {
+        HMODULE k = GetModuleHandleA("psapi.dll");
+        if (!k)
+            k = LoadLibraryA("psapi.dll");
+        if (k)
+            fn = (__qwse_t)GetProcAddress(k, "QueryWorkingSetEx");
         done = 1;
     }
     return fn;
@@ -371,6 +426,7 @@ static int __madvise_dontneed(void* addr, size_t size)
 {
     SYSTEM_INFO sysinfo = {};
     __ovm_t ovh;
+    __qwse_t qwse;
 
     GetSystemInfo(&sysinfo);
 
@@ -381,15 +437,20 @@ static int __madvise_dontneed(void* addr, size_t size)
         return -1;
     }
 
+    // QueryWorkingSetEx (Windows Vista+) unavailable: degrade to no-op.
+    qwse = qwse_fn();
+    if (qwse == NULL)
+        return 0;
+
     // Reject the region if any of its pages is locked (pure validation, works
     // regardless of OfferVirtualMemory availability).
-    PSAPI_WORKING_SET_EX_INFORMATION wset_info = {.VirtualAddress = addr};
+    __mman_working_set_ex_info wset_info = {.VirtualAddress = addr};
     WINBOOL locked = 0;
 
     while ((uintptr_t)wset_info.VirtualAddress < (uintptr_t)addr + size &&
            locked == 0)
     {
-        if (QueryWorkingSetEx(GetCurrentProcess(), &wset_info, sizeof(wset_info)) == 0)
+        if (qwse(GetCurrentProcess(), &wset_info, sizeof(wset_info)) == 0)
         {
             errno = __map_mman_error(GetLastError());
             return -1;
